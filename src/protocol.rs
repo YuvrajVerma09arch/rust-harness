@@ -166,3 +166,98 @@ pub struct OllamaFunctionCall {
     pub name: String,
     pub arguments: Value,
 }
+
+/// Anthropic Messages streaming usage counters. `cache_read_input_tokens`
+/// is reported separately from `input_tokens`, mirroring the API.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AnthropicUsage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    #[serde(default)]
+    pub cache_read_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub cache_creation_input_tokens: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AnthropicMessageStart {
+    pub usage: Option<AnthropicUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AnthropicContentBlock {
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    pub id: Option<String>,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AnthropicDelta {
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    pub text: Option<String>,
+    pub thinking: Option<String>,
+    pub partial_json: Option<String>,
+}
+
+/// One Anthropic Messages SSE event payload (the JSON after `data:`).
+/// Covers `message_start`, `content_block_start`, `content_block_delta`,
+/// and `message_delta`; unknown event types simply carry no fields.
+#[derive(Debug, Deserialize)]
+pub struct AnthropicStreamChunk {
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    pub index: Option<usize>,
+    pub message: Option<AnthropicMessageStart>,
+    pub content_block: Option<AnthropicContentBlock>,
+    pub delta: Option<AnthropicDelta>,
+    pub usage: Option<AnthropicUsage>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_anthropic_message_start_usage() {
+        let chunk: AnthropicStreamChunk = serde_json::from_str(
+            r#"{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"usage":{"input_tokens":42,"cache_read_input_tokens":7,"cache_creation_input_tokens":3,"output_tokens":1}}}"#,
+        )
+        .unwrap();
+        assert_eq!(chunk.kind, "message_start");
+        let usage = chunk.message.unwrap().usage.unwrap();
+        assert_eq!(usage.input_tokens, Some(42));
+        assert_eq!(usage.cache_read_input_tokens, Some(7));
+        assert_eq!(usage.cache_creation_input_tokens, Some(3));
+    }
+
+    #[test]
+    fn parses_anthropic_tool_use_block_and_json_delta() {
+        let start: AnthropicStreamChunk = serde_json::from_str(
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"read_file","input":{}}}"#,
+        )
+        .unwrap();
+        assert_eq!(start.index, Some(1));
+        let block = start.content_block.unwrap();
+        assert_eq!(block.kind, "tool_use");
+        assert_eq!(block.id.as_deref(), Some("toolu_1"));
+        assert_eq!(block.name.as_deref(), Some("read_file"));
+
+        let delta: AnthropicStreamChunk = serde_json::from_str(
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\": \"a.rs\"}"}}"#,
+        )
+        .unwrap();
+        assert_eq!(delta.delta.unwrap().partial_json.as_deref(), Some("{\"path\": \"a.rs\"}"));
+    }
+
+    #[test]
+    fn parses_anthropic_message_delta_usage() {
+        let chunk: AnthropicStreamChunk = serde_json::from_str(
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}"#,
+        )
+        .unwrap();
+        assert_eq!(chunk.kind, "message_delta");
+        assert_eq!(chunk.usage.unwrap().output_tokens, Some(9));
+    }
+}
