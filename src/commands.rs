@@ -34,7 +34,7 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "/provider",
         aliases: &["/p"],
-        usage: "/provider <ollama|openai-compat|kllm|opencode-free|opencode-go> [base_url]",
+        usage: "/provider <anthropic|ollama|openai-compat|kllm|opencode-free|opencode-go> [base_url]",
         description: "Switch inference backend provider and optional base URL",
     },
     SlashCommandSpec {
@@ -298,7 +298,7 @@ pub async fn handle_slash_command(
             let mut parts = args.split_whitespace();
             let Some(p_raw) = parts.next() else {
                 println!(
-                    "Active provider: {} ({})\nUsage: /provider <ollama|openai-compat|kllm|opencode-free|opencode-go> [base_url]",
+                    "Active provider: {} ({})\nUsage: /provider <anthropic|ollama|openai-compat|kllm|opencode-free|opencode-go> [base_url]",
                     harness.config().provider,
                     harness.config().base_url
                 );
@@ -345,7 +345,8 @@ pub async fn handle_slash_command(
             let env_label = HarnessConfig::api_key_env_label(cfg.provider);
             let key_label = if cfg.api_key.is_some() {
                 format!("{env_label} configured")
-            } else if matches!(cfg.provider, ProviderKind::Ollama) {
+            } else if !cfg.provider.uses_openai_wire() && !cfg.provider.uses_anthropic_wire() {
+                // Keyless local providers (today: Ollama) need no env key.
                 "not required / unset".to_string()
             } else {
                 format!("{env_label} missing")

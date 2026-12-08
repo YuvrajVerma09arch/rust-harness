@@ -25,6 +25,7 @@ enum CliProvider {
     Ollama,
     OpenaiCompat,
     Kllm,
+    Anthropic,
     OpencodeFree,
     OpencodeGo,
 }
@@ -37,9 +38,9 @@ enum CliPolicy {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "forge", version, about = "Fast local-codebase coding harness in Rust for local LLMs and OpenCode Free/Go")]
+#[command(name = "forge", version, about = "Fast local-codebase coding harness in Rust for local LLMs, Anthropic, and OpenCode Free/Go")]
 struct Args {
-    /// Model backend provider (ollama, openai-compat, kllm, opencode-free, opencode-go)
+    /// Model backend provider (anthropic, ollama, openai-compat, kllm, opencode-free, opencode-go)
     #[arg(long, value_enum, default_value = "ollama")]
     provider: CliProvider,
 
@@ -311,6 +312,7 @@ async fn main() -> Result<()> {
         CliProvider::Ollama => ProviderKind::Ollama,
         CliProvider::OpenaiCompat => ProviderKind::OpenaiCompat,
         CliProvider::Kllm => ProviderKind::Kllm,
+        CliProvider::Anthropic => ProviderKind::Anthropic,
         CliProvider::OpencodeFree => ProviderKind::OpencodeFree,
         CliProvider::OpencodeGo => ProviderKind::OpencodeGo,
     };

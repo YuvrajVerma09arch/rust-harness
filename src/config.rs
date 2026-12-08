@@ -9,6 +9,7 @@ pub enum ProviderKind {
     Ollama,
     OpenaiCompat,
     Kllm,
+    Anthropic,
     OpencodeFree,
     OpencodeGo,
 }
@@ -19,6 +20,7 @@ impl ProviderKind {
             ProviderKind::Ollama => "ollama",
             ProviderKind::OpenaiCompat => "openai-compat",
             ProviderKind::Kllm => "kllm",
+            ProviderKind::Anthropic => "anthropic",
             ProviderKind::OpencodeFree => "opencode-free",
             ProviderKind::OpencodeGo => "opencode-go",
         }
@@ -29,6 +31,7 @@ impl ProviderKind {
             ProviderKind::Ollama => "Ollama (Local)",
             ProviderKind::OpenaiCompat => "OpenAI-Compatible",
             ProviderKind::Kllm => "kllm (Kaggle llama.cpp)",
+            ProviderKind::Anthropic => "Anthropic Messages (Claude Code)",
             ProviderKind::OpencodeFree => "OpenCode Free (Zen)",
             ProviderKind::OpencodeGo => "OpenCode Go Plan",
         }
@@ -45,6 +48,13 @@ impl ProviderKind {
                 | ProviderKind::OpencodeFree
                 | ProviderKind::OpencodeGo
         )
+    }
+
+    /// True for providers spoken to over the Anthropic Messages API
+    /// (`POST /v1/messages`). This is the wire Claude Code itself uses,
+    /// including through proxies configured with ANTHROPIC_BASE_URL.
+    pub fn uses_anthropic_wire(self) -> bool {
+        matches!(self, ProviderKind::Anthropic)
     }
 }
 
@@ -64,10 +74,13 @@ impl FromStr for ProviderKind {
                 Ok(ProviderKind::OpenaiCompat)
             }
             "kllm" | "kaggle-llm" | "kaggle" => Ok(ProviderKind::Kllm),
+            "anthropic" | "claude" | "claude-code" | "tokenrouter" => {
+                Ok(ProviderKind::Anthropic)
+            }
             "opencode-free" | "zen" | "free" => Ok(ProviderKind::OpencodeFree),
             "opencode-go" | "go" | "opencode" => Ok(ProviderKind::OpencodeGo),
             other => Err(format!(
-                "Unknown provider '{other}'. Expected one of: ollama, openai-compat, kllm, opencode-free, opencode-go"
+                "Unknown provider '{other}'. Expected one of: anthropic, ollama, openai-compat, kllm, opencode-free, opencode-go"
             )),
         }
     }
@@ -140,6 +153,7 @@ impl HarnessConfig {
             // default is plain llama-server on localhost; real deploys
             // pass the URL via --base-url or KLLM_BASE_URL.
             ProviderKind::Kllm => "http://127.0.0.1:8080/v1",
+            ProviderKind::Anthropic => "https://api.anthropic.com",
             ProviderKind::OpencodeFree => "https://opencode.ai/zen/v1",
             ProviderKind::OpencodeGo => "https://opencode.ai/zen/go/v1",
         }
@@ -150,6 +164,7 @@ impl HarnessConfig {
             ProviderKind::Ollama => "qwen2.5-coder:7b",
             ProviderKind::OpenaiCompat => "local",
             ProviderKind::Kllm => "local",
+            ProviderKind::Anthropic => "claude-sonnet-4-5",
             ProviderKind::OpencodeFree => "nemotron-3.5-lightning-free",
             ProviderKind::OpencodeGo => "glm-5.3-flash",
         }
@@ -183,6 +198,11 @@ impl HarnessConfig {
             // kllm advertises the exact served model id (see `kllm status`
             // or /models); "local" is only a starting placeholder.
             ProviderKind::Kllm => &["local"],
+            ProviderKind::Anthropic => &[
+                "claude-sonnet-4-5",
+                "claude-opus-4-5",
+                "claude-haiku-4-5-20251001",
+            ],
         }
     }
 
@@ -198,6 +218,11 @@ impl HarnessConfig {
             ProviderKind::Kllm => {
                 Self::env_nonempty("KLLM_API_KEY").or_else(|| Self::env_nonempty("LOCAL_LLM_API_KEY"))
             }
+            // Same variables Claude Code reads: ANTHROPIC_API_KEY for the
+            // real Anthropic API, ANTHROPIC_AUTH_TOKEN for Bearer proxies
+            // such as TokenRouter configured via ANTHROPIC_BASE_URL.
+            ProviderKind::Anthropic => Self::env_nonempty("ANTHROPIC_API_KEY")
+                .or_else(|| Self::env_nonempty("ANTHROPIC_AUTH_TOKEN")),
             ProviderKind::OpenaiCompat => {
                 Self::env_nonempty("LOCAL_LLM_API_KEY").or_else(|| Self::env_nonempty("OPENAI_API_KEY"))
             }
@@ -210,6 +235,7 @@ impl HarnessConfig {
     pub fn env_base_url_for(provider: ProviderKind) -> Option<String> {
         match provider {
             ProviderKind::Kllm => Self::env_nonempty("KLLM_BASE_URL"),
+            ProviderKind::Anthropic => Self::env_nonempty("ANTHROPIC_BASE_URL"),
             _ => None,
         }
     }
@@ -218,6 +244,7 @@ impl HarnessConfig {
     pub fn env_model_for(provider: ProviderKind) -> Option<String> {
         match provider {
             ProviderKind::Kllm => Self::env_nonempty("KLLM_MODEL"),
+            ProviderKind::Anthropic => Self::env_nonempty("ANTHROPIC_MODEL"),
             _ => None,
         }
     }
@@ -243,6 +270,7 @@ impl HarnessConfig {
         match provider {
             ProviderKind::OpencodeFree | ProviderKind::OpencodeGo => "OPENCODE_API_KEY",
             ProviderKind::Kllm => "KLLM_API_KEY",
+            ProviderKind::Anthropic => "ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN",
             ProviderKind::OpenaiCompat => "LOCAL_LLM_API_KEY / OPENAI_API_KEY",
             _ => "LOCAL_LLM_API_KEY (optional)",
         }
@@ -288,6 +316,45 @@ mod tests {
         assert_eq!(
             HarnessConfig::resolve_base_url(ProviderKind::Ollama, None),
             HarnessConfig::default_base_url(ProviderKind::Ollama)
+        );
+    }
+
+    #[test]
+    fn anthropic_aliases_parse_to_anthropic() {
+        for alias in ["anthropic", "claude", "claude-code", "tokenrouter"] {
+            assert_eq!(
+                ProviderKind::from_str(alias).unwrap(),
+                ProviderKind::Anthropic,
+                "alias {alias}"
+            );
+        }
+    }
+
+    #[test]
+    fn anthropic_uses_messages_wire_with_api_defaults() {
+        assert!(ProviderKind::Anthropic.uses_anthropic_wire());
+        assert!(!ProviderKind::Anthropic.uses_openai_wire());
+        assert_eq!(ProviderKind::Anthropic.as_str(), "anthropic");
+        assert_eq!(
+            HarnessConfig::default_base_url(ProviderKind::Anthropic),
+            "https://api.anthropic.com"
+        );
+        assert_eq!(
+            HarnessConfig::default_model(ProviderKind::Anthropic),
+            "claude-sonnet-4-5"
+        );
+        assert_eq!(
+            HarnessConfig::api_key_env_label(ProviderKind::Anthropic),
+            "ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN"
+        );
+        // Explicit values must win even when ANTHROPIC_* env vars are set
+        // (as they are on machines where Claude Code is configured).
+        assert_eq!(
+            HarnessConfig::resolve_base_url(
+                ProviderKind::Anthropic,
+                Some("https://example.invalid".to_string())
+            ),
+            "https://example.invalid"
         );
     }
 
