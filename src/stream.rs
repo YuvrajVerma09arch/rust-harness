@@ -51,7 +51,10 @@ pub async fn fetch_endpoint_models(client: &Client, config: &HarnessConfig) -> R
     let base = config.base_url.trim_end_matches('/');
     let url = match config.provider {
         ProviderKind::Ollama => format!("{base}/api/tags"),
-        ProviderKind::OpenaiCompat | ProviderKind::OpencodeFree | ProviderKind::OpencodeGo => {
+        ProviderKind::OpenaiCompat
+        | ProviderKind::Kllm
+        | ProviderKind::OpencodeFree
+        | ProviderKind::OpencodeGo => {
             if base.ends_with("/v1") {
                 format!("{base}/models")
             } else {
@@ -104,7 +107,7 @@ pub async fn fetch_endpoint_models(client: &Client, config: &HarnessConfig) -> R
                 }
             }
         }
-        ProviderKind::OpencodeGo | ProviderKind::OpenaiCompat => {
+        ProviderKind::OpencodeGo | ProviderKind::OpenaiCompat | ProviderKind::Kllm => {
             if let Some(arr) = payload.get("data").and_then(|v| v.as_array()) {
                 for item in arr {
                     let tools_ok = item["capabilities"]["tools"]["supported"].as_bool().unwrap_or(true);
@@ -147,7 +150,10 @@ pub async fn stream_chat_completion(
             });
             (endpoint, payload)
         }
-        ProviderKind::OpenaiCompat | ProviderKind::OpencodeFree | ProviderKind::OpencodeGo => {
+        ProviderKind::OpenaiCompat
+        | ProviderKind::Kllm
+        | ProviderKind::OpencodeFree
+        | ProviderKind::OpencodeGo => {
             let base = config.base_url.trim_end_matches('/');
             let endpoint = if base.ends_with("/v1") {
                 format!("{base}/chat/completions")
@@ -257,6 +263,7 @@ pub async fn stream_chat_completion(
                     }
                 }
                 ProviderKind::OpenaiCompat
+                | ProviderKind::Kllm
                 | ProviderKind::OpencodeFree
                 | ProviderKind::OpencodeGo => {
                     let payload = match line.strip_prefix("data:") {

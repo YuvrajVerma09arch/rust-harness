@@ -8,6 +8,7 @@ use std::str::FromStr;
 pub enum ProviderKind {
     Ollama,
     OpenaiCompat,
+    Kllm,
     OpencodeFree,
     OpencodeGo,
 }
@@ -17,6 +18,7 @@ impl ProviderKind {
         match self {
             ProviderKind::Ollama => "ollama",
             ProviderKind::OpenaiCompat => "openai-compat",
+            ProviderKind::Kllm => "kllm",
             ProviderKind::OpencodeFree => "opencode-free",
             ProviderKind::OpencodeGo => "opencode-go",
         }
@@ -26,9 +28,23 @@ impl ProviderKind {
         match self {
             ProviderKind::Ollama => "Ollama (Local)",
             ProviderKind::OpenaiCompat => "OpenAI-Compatible",
+            ProviderKind::Kllm => "kllm (Kaggle llama.cpp)",
             ProviderKind::OpencodeFree => "OpenCode Free (Zen)",
             ProviderKind::OpencodeGo => "OpenCode Go Plan",
         }
+    }
+
+    /// True for providers spoken to over the OpenAI chat-completions wire
+    /// format (`POST /v1/chat/completions` plus `GET /v1/models`). kllm
+    /// serves exactly that format via llama-server on Kaggle.
+    pub fn uses_openai_wire(self) -> bool {
+        matches!(
+            self,
+            ProviderKind::OpenaiCompat
+                | ProviderKind::Kllm
+                | ProviderKind::OpencodeFree
+                | ProviderKind::OpencodeGo
+        )
     }
 }
 
@@ -47,10 +63,11 @@ impl FromStr for ProviderKind {
             "openai" | "openai-compat" | "llamacpp" | "llama.cpp" | "lmstudio" | "vllm" => {
                 Ok(ProviderKind::OpenaiCompat)
             }
+            "kllm" | "kaggle-llm" | "kaggle" => Ok(ProviderKind::Kllm),
             "opencode-free" | "zen" | "free" => Ok(ProviderKind::OpencodeFree),
             "opencode-go" | "go" | "opencode" => Ok(ProviderKind::OpencodeGo),
             other => Err(format!(
-                "Unknown provider '{other}'. Expected one of: ollama, openai-compat, opencode-free, opencode-go"
+                "Unknown provider '{other}'. Expected one of: ollama, openai-compat, kllm, opencode-free, opencode-go"
             )),
         }
     }
@@ -119,6 +136,10 @@ impl HarnessConfig {
         match provider {
             ProviderKind::Ollama => "http://127.0.0.1:11434",
             ProviderKind::OpenaiCompat => "http://127.0.0.1:8080/v1",
+            // kllm publishes a fresh ngrok URL on every deploy, so the
+            // default is plain llama-server on localhost; real deploys
+            // pass the URL via --base-url or KLLM_BASE_URL.
+            ProviderKind::Kllm => "http://127.0.0.1:8080/v1",
             ProviderKind::OpencodeFree => "https://opencode.ai/zen/v1",
             ProviderKind::OpencodeGo => "https://opencode.ai/zen/go/v1",
         }
@@ -128,6 +149,7 @@ impl HarnessConfig {
         match provider {
             ProviderKind::Ollama => "qwen2.5-coder:7b",
             ProviderKind::OpenaiCompat => "local",
+            ProviderKind::Kllm => "local",
             ProviderKind::OpencodeFree => "nemotron-3.5-lightning-free",
             ProviderKind::OpencodeGo => "glm-5.3-flash",
         }
@@ -158,19 +180,119 @@ impl HarnessConfig {
                 "llama3.2:3b",
             ],
             ProviderKind::OpenaiCompat => &["local-gguf", "qwen2.5-coder-7b-instruct"],
+            // kllm advertises the exact served model id (see `kllm status`
+            // or /models); "local" is only a starting placeholder.
+            ProviderKind::Kllm => &["local"],
         }
+    }
+
+    fn env_nonempty(name: &str) -> Option<String> {
+        std::env::var(name).ok().filter(|s| !s.trim().is_empty())
     }
 
     pub fn env_api_key_for(provider: ProviderKind) -> Option<String> {
         match provider {
             ProviderKind::OpencodeFree | ProviderKind::OpencodeGo => {
-                std::env::var("OPENCODE_API_KEY")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
+                Self::env_nonempty("OPENCODE_API_KEY")
             }
-            _ => std::env::var("LOCAL_LLM_API_KEY")
-                .ok()
-                .filter(|s| !s.trim().is_empty()),
+            ProviderKind::Kllm => {
+                Self::env_nonempty("KLLM_API_KEY").or_else(|| Self::env_nonempty("LOCAL_LLM_API_KEY"))
+            }
+            ProviderKind::OpenaiCompat => {
+                Self::env_nonempty("LOCAL_LLM_API_KEY").or_else(|| Self::env_nonempty("OPENAI_API_KEY"))
+            }
+            _ => Self::env_nonempty("LOCAL_LLM_API_KEY"),
         }
+    }
+
+    /// Provider-specific base URL from the environment, if configured.
+    /// For kllm this is the ngrok URL printed by `kllm up` / `kllm status`.
+    pub fn env_base_url_for(provider: ProviderKind) -> Option<String> {
+        match provider {
+            ProviderKind::Kllm => Self::env_nonempty("KLLM_BASE_URL"),
+            _ => None,
+        }
+    }
+
+    /// Provider-specific model id from the environment, if configured.
+    pub fn env_model_for(provider: ProviderKind) -> Option<String> {
+        match provider {
+            ProviderKind::Kllm => Self::env_nonempty("KLLM_MODEL"),
+            _ => None,
+        }
+    }
+
+    /// Explicit CLI value wins, then the provider env var, then the default.
+    pub fn resolve_base_url(provider: ProviderKind, explicit: Option<String>) -> String {
+        explicit
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| Self::env_base_url_for(provider))
+            .unwrap_or_else(|| Self::default_base_url(provider).to_string())
+    }
+
+    /// Explicit CLI value wins, then the provider env var, then the default.
+    pub fn resolve_model(provider: ProviderKind, explicit: Option<String>) -> String {
+        explicit
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| Self::env_model_for(provider))
+            .unwrap_or_else(|| Self::default_model(provider).to_string())
+    }
+
+    /// Env var name(s) that supply the API key for status display.
+    pub fn api_key_env_label(provider: ProviderKind) -> &'static str {
+        match provider {
+            ProviderKind::OpencodeFree | ProviderKind::OpencodeGo => "OPENCODE_API_KEY",
+            ProviderKind::Kllm => "KLLM_API_KEY",
+            ProviderKind::OpenaiCompat => "LOCAL_LLM_API_KEY / OPENAI_API_KEY",
+            _ => "LOCAL_LLM_API_KEY (optional)",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    #[test]
+    fn kllm_aliases_parse_to_kllm() {
+        assert_eq!(ProviderKind::from_str("kllm").unwrap(), ProviderKind::Kllm);
+        assert_eq!(ProviderKind::from_str("kaggle-llm").unwrap(), ProviderKind::Kllm);
+        assert_eq!(ProviderKind::from_str("KLLM").unwrap(), ProviderKind::Kllm);
+    }
+
+    #[test]
+    fn kllm_uses_openai_wire_with_local_defaults() {
+        assert!(ProviderKind::Kllm.uses_openai_wire());
+        assert_eq!(ProviderKind::Kllm.as_str(), "kllm");
+        assert_eq!(
+            HarnessConfig::default_base_url(ProviderKind::Kllm),
+            "http://127.0.0.1:8080/v1"
+        );
+        assert_eq!(HarnessConfig::default_model(ProviderKind::Kllm), "local");
+    }
+
+    #[test]
+    fn resolve_prefers_explicit_values_over_defaults() {
+        assert_eq!(
+            HarnessConfig::resolve_base_url(
+                ProviderKind::Kllm,
+                Some("https://example.ngrok-free.app/v1".to_string())
+            ),
+            "https://example.ngrok-free.app/v1"
+        );
+        assert_eq!(
+            HarnessConfig::resolve_model(ProviderKind::Ollama, None),
+            HarnessConfig::default_model(ProviderKind::Ollama)
+        );
+        assert_eq!(
+            HarnessConfig::resolve_base_url(ProviderKind::Ollama, None),
+            HarnessConfig::default_base_url(ProviderKind::Ollama)
+        );
+    }
+
+    #[test]
+    fn kllm_status_label_names_its_env_key() {
+        assert_eq!(HarnessConfig::api_key_env_label(ProviderKind::Kllm), "KLLM_API_KEY");
     }
 }
