@@ -101,14 +101,18 @@ fn build_anthropic_payload(
                 }
                 let mut blocks: Vec<Value> = Vec::new();
                 if let Some(content) = &msg.content {
-                    if !content.is_empty() {
+                    if !content.trim().is_empty() {
                         blocks.push(json!({"type": "text", "text": content}));
                     }
                 }
                 if let Some(calls) = &msg.tool_calls {
                     for tc in calls {
-                        let input: Value = serde_json::from_str(&tc.function.arguments)
+                        // Messages API requires input to be an object;
+                        // unparseable or non-object arguments coerce to {}
+                        // instead of rejecting the whole request.
+                        let parsed: Value = serde_json::from_str(&tc.function.arguments)
                             .unwrap_or_else(|_| json!({}));
+                        let input = if parsed.is_object() { parsed } else { json!({}) };
                         blocks.push(json!({
                             "type": "tool_use",
                             "id": tc.id,
@@ -117,10 +121,11 @@ fn build_anthropic_payload(
                         }));
                     }
                 }
-                if blocks.is_empty() {
-                    blocks.push(json!({"type": "text", "text": ""}));
+                // Empty assistant turns emit no message at all; an empty
+                // text block would be rejected by the API.
+                if !blocks.is_empty() {
+                    out_messages.push(json!({"role": "assistant", "content": blocks}));
                 }
-                out_messages.push(json!({"role": "assistant", "content": blocks}));
             }
             Role::User => {
                 if !pending_tool_results.is_empty() {
@@ -129,13 +134,14 @@ fn build_anthropic_payload(
                         "content": std::mem::take(&mut pending_tool_results),
                     }));
                 }
-                out_messages.push(json!({
-                    "role": "user",
-                    "content": [{
-                        "type": "text",
-                        "text": msg.content.clone().unwrap_or_default(),
-                    }],
-                }));
+                if let Some(content) = &msg.content {
+                    if !content.trim().is_empty() {
+                        out_messages.push(json!({
+                            "role": "user",
+                            "content": [{"type": "text", "text": content}],
+                        }));
+                    }
+                }
             }
         }
     }
@@ -145,17 +151,19 @@ fn build_anthropic_payload(
             "content": pending_tool_results,
         }));
     }
+    let mut out_messages = sanitize_anthropic_messages(out_messages);
     if out_messages.is_empty() {
         out_messages.push(json!({
             "role": "user",
-            "content": [{"type": "text", "text": ""}],
+            "content": [{"type": "text", "text": "Continue from the retained context."}],
         }));
     }
 
+    // No temperature: non-default sampling parameters return HTTP 400 on
+    // current Claude models, and the harness default (0.2) is non-default.
     let mut payload = json!({
         "model": config.model,
         "max_tokens": config.max_tokens,
-        "temperature": config.temperature.clamp(0.0, 1.0),
         "messages": out_messages,
         "stream": true,
     });
@@ -177,6 +185,87 @@ fn build_anthropic_payload(
         );
     }
     payload
+}
+
+/// Make a converted message list safe to send to the Messages API after
+/// compaction or other history surgery: drop leading assistant messages
+/// (first message must be user), drop `tool_result` blocks whose ids do
+/// not match the immediately preceding assistant `tool_use` blocks, drop
+/// empty text blocks, and order tool results before any text in a user
+/// message.
+fn sanitize_anthropic_messages(messages: Vec<Value>) -> Vec<Value> {
+    fn block_type(block: &Value) -> Option<&str> {
+        block.get("type").and_then(|v| v.as_str())
+    }
+
+    let mut out: Vec<Value> = Vec::new();
+    let mut valid_tool_ids: Vec<String> = Vec::new();
+    for msg in messages {
+        match msg.get("role").and_then(|v| v.as_str()) {
+            Some("assistant") => {
+                let has_user = !out.is_empty();
+                valid_tool_ids = msg
+                    .get("content")
+                    .and_then(|v| v.as_array())
+                    .map(|blocks| {
+                        blocks
+                            .iter()
+                            .filter(|b| block_type(b) == Some("tool_use"))
+                            .filter_map(|b| {
+                                b.get("id").and_then(|v| v.as_str()).map(|s| s.to_string())
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if has_user {
+                    out.push(msg);
+                } else {
+                    // Leading assistant turns are dropped, and their tool
+                    // ids must not validate following tool results.
+                    valid_tool_ids.clear();
+                }
+            }
+            Some("user") => {
+                let blocks = msg
+                    .get("content")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let mut results: Vec<Value> = Vec::new();
+                let mut rest: Vec<Value> = Vec::new();
+                for block in &blocks {
+                    match block_type(block) {
+                        Some("tool_result") => {
+                            let id = block
+                                .get("tool_use_id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            if valid_tool_ids.iter().any(|x| x == id) {
+                                results.push(block.clone());
+                            }
+                        }
+                        Some("text") => {
+                            let text = block.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                            if !text.trim().is_empty() {
+                                rest.push(block.clone());
+                            }
+                        }
+                        _ => rest.push(block.clone()),
+                    }
+                }
+                valid_tool_ids.clear();
+                if results.is_empty() && rest.is_empty() {
+                    continue;
+                }
+                results.extend(rest);
+                let mut cleaned = msg.clone();
+                cleaned["content"] = Value::Array(results);
+                out.push(cleaned);
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Attach credentials to a request. Anthropic requests carry exactly one
@@ -753,6 +842,56 @@ mod tests {
         }]
     }
 
+    fn tool_call(id: &str, arguments: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_string(),
+            kind: "function".to_string(),
+            function: ToolFunctionCall {
+                name: "read_file".to_string(),
+                arguments: arguments.to_string(),
+            },
+        }
+    }
+
+    #[test]
+    fn anthropic_payload_sanitizes_orphans_and_empty_blocks() {
+        let config = test_config(ProviderKind::Anthropic, "https://example.invalid".to_string());
+        let messages = vec![
+            // Leading assistant (+ its tool call) must be dropped, which
+            // also orphans the following tool result.
+            ChatMessage::assistant(
+                "leading".to_string(),
+                vec![tool_call("toolu_lead", "{\"path\":\"x.rs\"}")],
+            ),
+            ChatMessage::tool_result("toolu_lead".to_string(), "read_file".to_string(), "orphan".to_string()),
+            ChatMessage::user("   "),
+            ChatMessage::user("real question"),
+            // Whitespace text is dropped; non-object args coerce to {}.
+            ChatMessage::assistant("   ".to_string(), vec![tool_call("toolu_1", "[1,2]")]),
+            ChatMessage::tool_result("toolu_1".to_string(), "read_file".to_string(), "body".to_string()),
+            // Empty assistant turn emits nothing.
+            ChatMessage::assistant(String::new(), vec![]),
+            ChatMessage::user("thanks"),
+        ];
+
+        let payload = build_anthropic_payload(&config, &messages, &[]);
+        let msgs = payload["messages"].as_array().unwrap();
+
+        assert_eq!(msgs.len(), 4, "payload: {payload}");
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(msgs[0]["content"][0]["text"], "real question");
+        assert_eq!(msgs[1]["role"], "assistant");
+        assert_eq!(msgs[1]["content"].as_array().unwrap().len(), 1);
+        assert_eq!(msgs[1]["content"][0]["type"], "tool_use");
+        assert_eq!(msgs[1]["content"][0]["input"], json!({}));
+        assert_eq!(msgs[2]["role"], "user");
+        assert_eq!(msgs[2]["content"][0]["type"], "tool_result");
+        assert_eq!(msgs[2]["content"][0]["tool_use_id"], "toolu_1");
+        assert_eq!(msgs[3]["content"][0]["text"], "thanks");
+        assert!(!payload.to_string().contains("\"text\":\"\""), "no empty text blocks allowed");
+        assert!(payload.get("temperature").is_none());
+    }
+
     #[test]
     fn anthropic_url_tolerates_v1_suffix_variants() {
         assert_eq!(
@@ -807,6 +946,7 @@ mod tests {
         let payload = build_anthropic_payload(&config, &messages, &sample_tools());
 
         assert_eq!(payload["system"], "You are Forge.");
+        assert!(payload.get("temperature").is_none(), "temperature must be omitted for Anthropic");
         assert_eq!(payload["model"], "test-model");
         assert_eq!(payload["messages"][0]["role"], "user");
         let assistant = &payload["messages"][1]["content"];
