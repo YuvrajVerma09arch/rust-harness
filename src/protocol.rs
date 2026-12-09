@@ -190,6 +190,20 @@ pub struct AnthropicContentBlock {
     pub kind: String,
     pub id: Option<String>,
     pub name: Option<String>,
+    /// Present on text blocks that arrive whole in `content_block_start`.
+    pub text: Option<String>,
+    /// Present on thinking blocks that arrive whole.
+    pub thinking: Option<String>,
+    /// Tool input object; `{}` placeholder on spec-shaped servers, but
+    /// some compatible servers populate it in the start event.
+    pub input: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AnthropicError {
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -213,6 +227,7 @@ pub struct AnthropicStreamChunk {
     pub content_block: Option<AnthropicContentBlock>,
     pub delta: Option<AnthropicDelta>,
     pub usage: Option<AnthropicUsage>,
+    pub error: Option<AnthropicError>,
 }
 
 #[cfg(test)]
@@ -249,6 +264,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(delta.delta.unwrap().partial_json.as_deref(), Some("{\"path\": \"a.rs\"}"));
+    }
+
+    #[test]
+    fn parses_anthropic_error_event() {
+        let chunk: AnthropicStreamChunk = serde_json::from_str(
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+        )
+        .unwrap();
+        assert_eq!(chunk.kind, "error");
+        let err = chunk.error.unwrap();
+        assert_eq!(err.kind, "overloaded_error");
+        assert_eq!(err.message.as_deref(), Some("Overloaded"));
     }
 
     #[test]

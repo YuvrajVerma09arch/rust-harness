@@ -1,6 +1,6 @@
 # ForgeCode (Rust Local Coding Harness)
 
-A zero-cloud, ultra-low-latency coding agent harness written in Rust, modeled after OpenCode and Claude Code's tool-calling loop, designed exclusively for your **local LLMs** (Ollama, `llama.cpp`, LM Studio, vLLM) and **OpenCode Free / Go** models.
+An ultra-low-latency coding agent harness written in Rust, modeled after OpenCode and Claude Code's tool-calling loop, designed for your **local LLMs** (Ollama, `llama.cpp`, LM Studio, vLLM), **hosted models** (kllm on Kaggle, OpenCode Free / Go), and the **Anthropic Messages API** (including Claude Code-style gateway configuration).
 
 ## Architecture
 
@@ -40,7 +40,7 @@ A zero-cloud, ultra-low-latency coding agent harness written in Rust, modeled af
 | `/todos` | — | Show current `todo_write` task checklist |
 | `/diff` | `/git` | Run `git status` and `git diff` directly inside workspace |
 | `/init [--write]` | — | Inspect repo manifests and optionally write `AGENTS.md` |
-| `/temp <0.0..1.0>` | — | Tune sampling temperature mid-session |
+| `/temp <0.0..1.0>` | — | Tune sampling temperature mid-session (not sent to Anthropic; current Claude models reject it) |
 | `/turns <1..64>` | — | Tune maximum tool-loop turns per prompt |
 | `/session [new\|id]` | — | Inspect or rotate sticky `x-opencode-session` prompt-cache ID |
 | `/export [file.md]` | — | Export session transcript as Markdown inside workspace |
@@ -53,18 +53,18 @@ Every provider is selected with `--provider <name>` (or `/provider <name>` in th
 
 | Provider | Wire format | Default endpoint | Environment variables |
 | --- | --- | --- | --- |
-| `anthropic` | Anthropic Messages (`/v1/messages`) | `https://api.anthropic.com` | `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_MODEL` |
+| `anthropic` | Anthropic Messages (`/v1/messages`) | `https://api.anthropic.com` | `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` (Bearer, wins) or `ANTHROPIC_API_KEY` (x-api-key), `ANTHROPIC_MODEL` |
 | `ollama` | Ollama NDJSON (`/api/chat`) | `http://127.0.0.1:11434` | — |
-| `openai-compat` | OpenAI (`/v1/chat/completions`) | `http://127.0.0.1:8080/v1` | `LOCAL_LLM_API_KEY` or `OPENAI_API_KEY` |
+| `openai-compat` | OpenAI (`/v1/chat/completions`) | `http://127.0.0.1:8080/v1` | `LOCAL_LLM_API_KEY` |
 | `kllm` | OpenAI (`/v1/chat/completions`) | `http://127.0.0.1:8080/v1` | `KLLM_API_KEY` (fallback `LOCAL_LLM_API_KEY`), `KLLM_BASE_URL`, `KLLM_MODEL` |
 | `opencode-free` | OpenAI (`/v1/chat/completions`) | `https://opencode.ai/zen/v1` | `OPENCODE_API_KEY` |
 | `opencode-go` | OpenAI (`/v1/chat/completions`) | `https://opencode.ai/zen/go/v1` | `OPENCODE_API_KEY` |
 
-Base URLs are accepted with or without a trailing `/v1`, and an Anthropic base URL may also be given as the full `/v1/messages` endpoint.
+For the Anthropic and OpenAI-compatible providers, base URLs are accepted with or without a trailing `/v1`; an Anthropic base URL may also be given as the full `/v1/messages` (or `/v1/models`) endpoint. Ollama expects the host root (`http://127.0.0.1:11434`).
 
 ### Claude Code global configuration
 
-If Claude Code is already configured globally through `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` (or `ANTHROPIC_API_KEY`), and `ANTHROPIC_MODEL` in your shell environment, ForgeCode reuses that exact setup with no new keys to copy:
+If Claude Code is already configured globally through `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` (or `ANTHROPIC_API_KEY`), and `ANTHROPIC_MODEL` in your shell environment, ForgeCode reuses that setup with no new keys to copy (API-key/Bearer gateway setups; Bedrock/Vertex-style cloud signing is not supported):
 
 ```bash
 # Picks up ANTHROPIC_BASE_URL / token / ANTHROPIC_MODEL automatically
@@ -74,7 +74,7 @@ If Claude Code is already configured globally through `ANTHROPIC_BASE_URL`, `ANT
 ./target/release/forge --provider anthropic --base-url https://api.tokenrouter.com --model anthropic/claude-sonnet-5
 ```
 
-This also works mid-session with `/provider anthropic`, and `/models` lists the configured endpoint's catalog. Requests send both `x-api-key` and `Authorization: Bearer` plus `anthropic-version`, so the real Anthropic API and Bearer-token proxies (the `ANTHROPIC_AUTH_TOKEN` style Claude Code uses) both work.
+This also works mid-session with `/provider anthropic`, and `/models` lists the configured endpoint's catalog. Credential precedence matches Claude Code: `ANTHROPIC_AUTH_TOKEN` is sent only as `Authorization: Bearer` and wins over `ANTHROPIC_API_KEY`, which is sent only as `x-api-key`; requests also carry `anthropic-version`. Use a direct Anthropic API key for `api.anthropic.com`, or an auth token for Bearer-token proxies (the TokenRouter style).
 
 ### Hosted model from kllm (`/Users/yuvraj/kllm`)
 
@@ -96,9 +96,12 @@ export KLLM_BASE_URL="https://xxxx.ngrok-free.app/v1"
 export KLLM_MODEL="<model-from-kllm-status>"
 ./target/release/forge --provider kllm
 
-# The same deployment also works over the Anthropic wire
-# (kllm base URL without /v1, key as the Anthropic token):
-./target/release/forge --provider anthropic --base-url https://xxxx.ngrok-free.app --model <model-from-kllm-status>
+# The same deployment also works over the Anthropic wire (kllm base URL
+# without /v1). The kllm key must be passed explicitly as the Anthropic
+# token for this command only; never point your global Anthropic
+# credential at the kllm endpoint:
+: "${KLLM_API_KEY:?set KLLM_API_KEY from the kllm status output first}"
+ANTHROPIC_API_KEY= ANTHROPIC_AUTH_TOKEN="$KLLM_API_KEY" ./target/release/forge --provider anthropic --base-url https://xxxx.ngrok-free.app --model <model-from-kllm-status>
 ```
 
 The model must be an instruct GGUF whose chat template supports tool calling. The server must be running (`kllm up`) while ForgeCode uses it; after `kllm down` the URL stops answering.

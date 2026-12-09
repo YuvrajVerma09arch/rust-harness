@@ -128,12 +128,23 @@ impl FromStr for PermissionPolicy {
     }
 }
 
+/// Which HTTP header carries the resolved credential. Anthropic follows
+/// Claude Code: an auth token is sent only as `Authorization: Bearer`,
+/// an API key only as `x-api-key`. All other providers use Bearer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ApiKeyKind {
+    #[default]
+    Bearer,
+    XApiKey,
+}
+
 #[derive(Debug, Clone)]
 pub struct HarnessConfig {
     pub provider: ProviderKind,
     pub base_url: String,
     pub model: String,
     pub api_key: Option<String>,
+    pub api_key_kind: ApiKeyKind,
     pub session_id: String,
     pub workspace_root: PathBuf,
     pub temperature: f32,
@@ -206,62 +217,98 @@ impl HarnessConfig {
         }
     }
 
-    fn env_nonempty(name: &str) -> Option<String> {
-        std::env::var(name).ok().filter(|s| !s.trim().is_empty())
+    fn env_value(getter: &dyn Fn(&str) -> Option<String>, name: &str) -> Option<String> {
+        getter(name)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
     }
 
-    pub fn env_api_key_for(provider: ProviderKind) -> Option<String> {
+    /// Resolve the provider credential and which header carries it.
+    /// Lookup-based so precedence can be unit-tested without mutating
+    /// the process environment (which is shared across parallel tests).
+    pub fn env_credential_for_with(
+        provider: ProviderKind,
+        getter: &dyn Fn(&str) -> Option<String>,
+    ) -> Option<(String, ApiKeyKind)> {
+        let get = |name: &str| Self::env_value(getter, name);
         match provider {
             ProviderKind::OpencodeFree | ProviderKind::OpencodeGo => {
-                Self::env_nonempty("OPENCODE_API_KEY")
+                get("OPENCODE_API_KEY").map(|k| (k, ApiKeyKind::Bearer))
             }
-            ProviderKind::Kllm => {
-                Self::env_nonempty("KLLM_API_KEY").or_else(|| Self::env_nonempty("LOCAL_LLM_API_KEY"))
-            }
-            // Same variables Claude Code reads: ANTHROPIC_API_KEY for the
-            // real Anthropic API, ANTHROPIC_AUTH_TOKEN for Bearer proxies
-            // such as TokenRouter configured via ANTHROPIC_BASE_URL.
-            ProviderKind::Anthropic => Self::env_nonempty("ANTHROPIC_API_KEY")
-                .or_else(|| Self::env_nonempty("ANTHROPIC_AUTH_TOKEN")),
-            ProviderKind::OpenaiCompat => {
-                Self::env_nonempty("LOCAL_LLM_API_KEY").or_else(|| Self::env_nonempty("OPENAI_API_KEY"))
-            }
-            _ => Self::env_nonempty("LOCAL_LLM_API_KEY"),
+            ProviderKind::Kllm => get("KLLM_API_KEY")
+                .or_else(|| get("LOCAL_LLM_API_KEY"))
+                .map(|k| (k, ApiKeyKind::Bearer)),
+            // Claude Code precedence: ANTHROPIC_AUTH_TOKEN (Bearer,
+            // gateway/proxy credentials) wins over ANTHROPIC_API_KEY
+            // (x-api-key, direct Anthropic API keys). Only the winning
+            // credential is sent, in only its own header.
+            ProviderKind::Anthropic => get("ANTHROPIC_AUTH_TOKEN")
+                .map(|k| (k, ApiKeyKind::Bearer))
+                .or_else(|| get("ANTHROPIC_API_KEY").map(|k| (k, ApiKeyKind::XApiKey))),
+            _ => get("LOCAL_LLM_API_KEY").map(|k| (k, ApiKeyKind::Bearer)),
         }
+    }
+
+    pub fn env_credential_for(provider: ProviderKind) -> Option<(String, ApiKeyKind)> {
+        Self::env_credential_for_with(provider, &|n| std::env::var(n).ok())
     }
 
     /// Provider-specific base URL from the environment, if configured.
     /// For kllm this is the ngrok URL printed by `kllm up` / `kllm status`.
-    pub fn env_base_url_for(provider: ProviderKind) -> Option<String> {
+    pub fn env_base_url_for_with(
+        provider: ProviderKind,
+        getter: &dyn Fn(&str) -> Option<String>,
+    ) -> Option<String> {
         match provider {
-            ProviderKind::Kllm => Self::env_nonempty("KLLM_BASE_URL"),
-            ProviderKind::Anthropic => Self::env_nonempty("ANTHROPIC_BASE_URL"),
+            ProviderKind::Kllm => Self::env_value(getter, "KLLM_BASE_URL"),
+            ProviderKind::Anthropic => Self::env_value(getter, "ANTHROPIC_BASE_URL"),
             _ => None,
         }
     }
 
     /// Provider-specific model id from the environment, if configured.
-    pub fn env_model_for(provider: ProviderKind) -> Option<String> {
+    pub fn env_model_for_with(
+        provider: ProviderKind,
+        getter: &dyn Fn(&str) -> Option<String>,
+    ) -> Option<String> {
         match provider {
-            ProviderKind::Kllm => Self::env_nonempty("KLLM_MODEL"),
-            ProviderKind::Anthropic => Self::env_nonempty("ANTHROPIC_MODEL"),
+            ProviderKind::Kllm => Self::env_value(getter, "KLLM_MODEL"),
+            ProviderKind::Anthropic => Self::env_value(getter, "ANTHROPIC_MODEL"),
             _ => None,
         }
     }
 
     /// Explicit CLI value wins, then the provider env var, then the default.
     pub fn resolve_base_url(provider: ProviderKind, explicit: Option<String>) -> String {
+        Self::resolve_base_url_with(provider, explicit, &|n| std::env::var(n).ok())
+    }
+
+    pub fn resolve_base_url_with(
+        provider: ProviderKind,
+        explicit: Option<String>,
+        getter: &dyn Fn(&str) -> Option<String>,
+    ) -> String {
         explicit
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| Self::env_base_url_for(provider))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| Self::env_base_url_for_with(provider, getter))
             .unwrap_or_else(|| Self::default_base_url(provider).to_string())
     }
 
     /// Explicit CLI value wins, then the provider env var, then the default.
     pub fn resolve_model(provider: ProviderKind, explicit: Option<String>) -> String {
+        Self::resolve_model_with(provider, explicit, &|n| std::env::var(n).ok())
+    }
+
+    pub fn resolve_model_with(
+        provider: ProviderKind,
+        explicit: Option<String>,
+        getter: &dyn Fn(&str) -> Option<String>,
+    ) -> String {
         explicit
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| Self::env_model_for(provider))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| Self::env_model_for_with(provider, getter))
             .unwrap_or_else(|| Self::default_model(provider).to_string())
     }
 
@@ -271,7 +318,7 @@ impl HarnessConfig {
             ProviderKind::OpencodeFree | ProviderKind::OpencodeGo => "OPENCODE_API_KEY",
             ProviderKind::Kllm => "KLLM_API_KEY",
             ProviderKind::Anthropic => "ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN",
-            ProviderKind::OpenaiCompat => "LOCAL_LLM_API_KEY / OPENAI_API_KEY",
+            ProviderKind::OpenaiCompat => "LOCAL_LLM_API_KEY",
             _ => "LOCAL_LLM_API_KEY (optional)",
         }
     }
@@ -361,5 +408,120 @@ mod tests {
     #[test]
     fn kllm_status_label_names_its_env_key() {
         assert_eq!(HarnessConfig::api_key_env_label(ProviderKind::Kllm), "KLLM_API_KEY");
+    }
+
+    fn fake_env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |name| map.get(name).cloned()
+    }
+
+    #[test]
+    fn anthropic_auth_token_wins_over_api_key_as_bearer() {
+        // Claude Code precedence: AUTH_TOKEN (Bearer) before API_KEY.
+        let env = fake_env(&[
+            ("ANTHROPIC_AUTH_TOKEN", "gateway-token"),
+            ("ANTHROPIC_API_KEY", "direct-key"),
+        ]);
+        assert_eq!(
+            HarnessConfig::env_credential_for_with(ProviderKind::Anthropic, &env),
+            Some(("gateway-token".to_string(), ApiKeyKind::Bearer))
+        );
+    }
+
+    #[test]
+    fn anthropic_api_key_used_as_x_api_key_without_token() {
+        let env = fake_env(&[("ANTHROPIC_API_KEY", "direct-key")]);
+        assert_eq!(
+            HarnessConfig::env_credential_for_with(ProviderKind::Anthropic, &env),
+            Some(("direct-key".to_string(), ApiKeyKind::XApiKey))
+        );
+    }
+
+    #[test]
+    fn kllm_key_preferred_over_local_fallback() {
+        let env = fake_env(&[
+            ("KLLM_API_KEY", "kllm-key"),
+            ("LOCAL_LLM_API_KEY", "local-key"),
+        ]);
+        assert_eq!(
+            HarnessConfig::env_credential_for_with(ProviderKind::Kllm, &env),
+            Some(("kllm-key".to_string(), ApiKeyKind::Bearer))
+        );
+        let fallback_only = fake_env(&[("LOCAL_LLM_API_KEY", "local-key")]);
+        assert_eq!(
+            HarnessConfig::env_credential_for_with(ProviderKind::Kllm, &fallback_only),
+            Some(("local-key".to_string(), ApiKeyKind::Bearer))
+        );
+    }
+
+    #[test]
+    fn openai_compat_ignores_openai_api_key_env() {
+        // Only LOCAL_LLM_API_KEY feeds openai-compat; an unrelated
+        // OPENAI_API_KEY exported for other tools must not be sent.
+        let env = fake_env(&[("OPENAI_API_KEY", "sk-unrelated")]);
+        assert_eq!(
+            HarnessConfig::env_credential_for_with(ProviderKind::OpenaiCompat, &env),
+            None
+        );
+    }
+
+    #[test]
+    fn env_values_are_trimmed_and_blanks_skipped() {
+        let env = fake_env(&[
+            ("ANTHROPIC_BASE_URL", "  https://example.com  "),
+            ("ANTHROPIC_MODEL", "   "),
+            ("KLLM_API_KEY", "  kllm-key  "),
+        ]);
+        assert_eq!(
+            HarnessConfig::env_base_url_for_with(ProviderKind::Anthropic, &env),
+            Some("https://example.com".to_string())
+        );
+        // Blank model falls through to the default instead of "".
+        assert_eq!(
+            HarnessConfig::resolve_model_with(ProviderKind::Anthropic, None, &env),
+            HarnessConfig::default_model(ProviderKind::Anthropic)
+        );
+        assert_eq!(
+            HarnessConfig::env_credential_for_with(ProviderKind::Kllm, &env),
+            Some(("kllm-key".to_string(), ApiKeyKind::Bearer))
+        );
+    }
+
+    #[test]
+    fn env_base_url_and_model_resolve_per_provider() {
+        let env = fake_env(&[
+            ("ANTHROPIC_BASE_URL", "https://api.tokenrouter.com"),
+            ("ANTHROPIC_MODEL", "deepseek/deepseek-v4.1-flash-1017-free"),
+            ("KLLM_BASE_URL", "https://example.ngrok-free.app/v1"),
+            ("KLLM_MODEL", "qwen3.8-27b-heretic-q4_k_m"),
+        ]);
+        assert_eq!(
+            HarnessConfig::resolve_base_url_with(ProviderKind::Anthropic, None, &env),
+            "https://api.tokenrouter.com"
+        );
+        assert_eq!(
+            HarnessConfig::resolve_model_with(ProviderKind::Anthropic, None, &env),
+            "deepseek/deepseek-v4.1-flash-1017-free"
+        );
+        assert_eq!(
+            HarnessConfig::resolve_base_url_with(ProviderKind::Kllm, None, &env),
+            "https://example.ngrok-free.app/v1"
+        );
+        assert_eq!(
+            HarnessConfig::resolve_model_with(ProviderKind::Kllm, None, &env),
+            "qwen3.8-27b-heretic-q4_k_m"
+        );
+        // Explicit values beat the environment.
+        assert_eq!(
+            HarnessConfig::resolve_model_with(
+                ProviderKind::Anthropic,
+                Some("explicit-model".to_string()),
+                &env
+            ),
+            "explicit-model"
+        );
     }
 }
