@@ -1,0 +1,32 @@
+[package]
+name = "forgecode"
+version = "0.1.0"
+edition = "2021"
+description = "Ultra-fast local-only coding agent harness in Rust with streaming tool execution for Ollama, llama.cpp, vLLM, and LM Studio."
+license = "Apache-2.0"
+
+[[bin]]
+name = "forge"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+bytes = "1.9"
+clap = { version = "4.5", features = ["derive", "env"] }
+crossterm = "0.28"
+futures-util = "0.3"
+globset = "0.4"
+ignore = "0.4"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+similar = "2.6"
+tokio = { version = "1.43", features = ["full"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
