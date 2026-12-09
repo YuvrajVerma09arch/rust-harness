@@ -1,0 +1,68 @@
+# Rust / Cargo build output
+/target
+**/*.rs.bk
+*.pdb
+*.dwp
+# NOTE: Cargo.lock is intentionally committed — this is a binary crate
+# (forge), so the lockfile pins reproducible dependency builds.
+
+# Compiled artifacts (in case any are produced outside target/)
+*.rlib
+*.rmeta
+*.so
+*.dylib
+*.dll
+*.a
+*.dSYM/
+*.dSYM
+
+# Environment files and secrets — never commit credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+id_rsa
+id_rsa.*
+id_ed25519
+id_ed25519.*
+*.p12
+*.pfx
+
+# Logs and temporary files
+*.log
+logs/
+*.out
+*.tmp
+*.temp
+.cache/
+
+# Coverage and profiling output
+coverage/
+*.profraw
+*.profdata
+flamegraph.svg
+perf.data
+perf.data.old
+
+# Editor and IDE settings
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.vscode-test/
+
+# Operating system files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+Desktop.ini
+
+# Local tooling artifacts
+.direnv/
+*.local
