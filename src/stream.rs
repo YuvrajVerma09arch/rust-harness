@@ -365,6 +365,7 @@ pub async fn stream_chat_completion(
     let mut anthropic_input_tokens: Option<u64> = None;
     let mut anthropic_cache_read_tokens: u64 = 0;
     let mut anthropic_cache_creation_tokens: u64 = 0;
+    let mut anthropic_stream_error: Option<String> = None;
 
     while let Some(chunk_res) = byte_stream.next().await {
         let chunk = chunk_res.context("Network error while streaming from LLM")?;
@@ -433,6 +434,16 @@ pub async fn stream_chat_completion(
                         continue;
                     }
                     if let Ok(parsed) = serde_json::from_str::<AnthropicStreamChunk>(payload) {
+                        if parsed.kind == "error" {
+                            anthropic_stream_error = Some(match &parsed.error {
+                                Some(err) => format!(
+                                    "{}: {}",
+                                    err.kind,
+                                    err.message.clone().unwrap_or_else(|| "unknown error".to_string())
+                                ),
+                                None => "unknown stream error".to_string(),
+                            });
+                        }
                         match parsed.kind.as_str() {
                             "message_start" => {
                                 if let Some(usage) = parsed.message.and_then(|m| m.usage) {
@@ -445,11 +456,52 @@ pub async fn stream_chat_completion(
                             }
                             "content_block_start" => {
                                 if let Some(block) = parsed.content_block {
-                                    if block.kind == "tool_use" {
-                                        let entry =
-                                            partial_calls.entry(parsed.index.unwrap_or(0)).or_default();
-                                        entry.id = block.id.unwrap_or_default();
-                                        entry.name = block.name.unwrap_or_default();
+                                    let start_index = parsed.index.unwrap_or(0);
+                                    match block.kind.clone().as_str() {
+                                        "tool_use" => {
+                                            let entry =
+                                                partial_calls.entry(start_index).or_default();
+                                            entry.id = block.id.unwrap_or_default();
+                                            entry.name = block.name.unwrap_or_default();
+                                            // Spec servers send an {} placeholder here and
+                                            // stream the real input as deltas; compatible
+                                            // servers may populate it directly.
+                                            if let Some(input) = block.input {
+                                                if input
+                                                    .as_object()
+                                                    .map(|o| !o.is_empty())
+                                                    .unwrap_or(false)
+                                                {
+                                                    entry.arguments = input.to_string();
+                                                }
+                                            }
+                                        }
+                                        "text" => {
+                                            if let Some(text) = block.text {
+                                                if !text.is_empty() {
+                                                    if first_token_ms.is_none() {
+                                                        first_token_ms =
+                                                            Some(started.elapsed().as_millis());
+                                                    }
+                                                    approx_tokens += 1;
+                                                    full_content.push_str(&text);
+                                                    let _ = tx.send(StreamEvent::TextDelta(text));
+                                                }
+                                            }
+                                        }
+                                        "thinking" => {
+                                            if let Some(thinking) = block.thinking {
+                                                if !thinking.is_empty() {
+                                                    if first_token_ms.is_none() {
+                                                        first_token_ms =
+                                                            Some(started.elapsed().as_millis());
+                                                    }
+                                                    let _ =
+                                                        tx.send(StreamEvent::ReasoningDelta(thinking));
+                                                }
+                                            }
+                                        }
+                                        _ => {}
                                     }
                                 }
                             }
@@ -496,6 +548,17 @@ pub async fn stream_chat_completion(
                             }
                             "message_delta" => {
                                 if let Some(usage) = parsed.usage {
+                                    // Compatible servers may report input/cache
+                                    // counters only here, not in message_start.
+                                    if usage.input_tokens.is_some() {
+                                        anthropic_input_tokens = usage.input_tokens;
+                                    }
+                                    if let Some(v) = usage.cache_read_input_tokens {
+                                        anthropic_cache_read_tokens = v;
+                                    }
+                                    if let Some(v) = usage.cache_creation_input_tokens {
+                                        anthropic_cache_creation_tokens = v;
+                                    }
                                     if let (Some(output), Some(input)) =
                                         (usage.output_tokens, anthropic_input_tokens)
                                     {
@@ -581,6 +644,12 @@ pub async fn stream_chat_completion(
                 }
             }
         }
+    }
+
+    // A mid-stream provider error invalidates the whole turn: never
+    // finalize or execute tool calls accumulated before the error.
+    if let Some(err) = anthropic_stream_error {
+        bail!("Anthropic stream error: {err}");
     }
 
     let mut tool_calls = finalized_ollama_calls;
@@ -861,6 +930,49 @@ mod tests {
         assert!(lower.contains("authorization: bearer test-key"), "missing bearer header");
         assert!(!lower.contains("x-api-key:"), "bearer mode must not send x-api-key");
         assert_eq!(output.content, "ok");
+    }
+
+    #[tokio::test]
+    async fn anthropic_error_event_fails_turn_without_executing_tools() {
+        let body = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read_file\",\"input\":{}}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\": \\\"a.rs\\\"}\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
+        );
+        let (base_url, server) = serve_once(body.to_string()).await;
+        let config = test_config(ProviderKind::Anthropic, base_url);
+        let messages = vec![ChatMessage::user("read a.rs")];
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let result = stream_chat_completion(&Client::new(), &config, &messages, &sample_tools(), tx).await;
+        let _ = server.await;
+        let err = result.expect_err("errored turn must fail instead of returning tool calls");
+        assert!(format!("{err:#}").contains("overloaded_error"), "unexpected error: {err:#}");
+    }
+
+    #[tokio::test]
+    async fn anthropic_delta_usage_used_when_start_has_no_input() {
+        let body = concat!(
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"hi\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" there\"}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":5,\"cache_read_input_tokens\":2,\"output_tokens\":3}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        );
+        let (base_url, server) = serve_once(body.to_string()).await;
+        let config = test_config(ProviderKind::Anthropic, base_url);
+        let messages = vec![ChatMessage::user("hi")];
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let output = stream_chat_completion(&Client::new(), &config, &messages, &[], tx)
+            .await
+            .unwrap();
+        let _ = server.await;
+        // Initial text from content_block_start plus the delta.
+        assert_eq!(output.content, "hi there");
+        assert_eq!(output.usage.prompt_tokens, 7);
+        assert_eq!(output.usage.cached_tokens, 2);
+        assert_eq!(output.usage.completion_tokens, 3);
+        assert!(!output.usage.is_estimated);
     }
 
     #[tokio::test]
