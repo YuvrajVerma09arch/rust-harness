@@ -10,7 +10,7 @@ use agent::AgentHarness;
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
 use commands::{handle_slash_command, matching_commands, parse_input, CommandOutcome, ParsedInput};
-use config::{HarnessConfig, PermissionPolicy, ProviderKind};
+use config::{ApiKeyKind, HarnessConfig, PermissionPolicy, ProviderKind};
 use crossterm::cursor::MoveToColumn;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::execute;
@@ -324,7 +324,9 @@ async fn main() -> Result<()> {
 
     let base_url = HarnessConfig::resolve_base_url(provider, args.base_url);
     let model = HarnessConfig::resolve_model(provider, args.model);
-    let api_key = HarnessConfig::env_api_key_for(provider);
+    let (api_key, api_key_kind) = HarnessConfig::env_credential_for(provider)
+        .map(|(key, kind)| (Some(key), kind))
+        .unwrap_or((None, ApiKeyKind::Bearer));
 
     let sandbox = WorkspaceSandbox::new(&args.workspace)?;
     let config = HarnessConfig {
@@ -332,6 +334,7 @@ async fn main() -> Result<()> {
         base_url,
         model,
         api_key,
+        api_key_kind,
         session_id: generate_session_id(),
         workspace_root: sandbox.root().to_path_buf(),
         temperature: args.temperature,

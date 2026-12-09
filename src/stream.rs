@@ -1,11 +1,11 @@
-use crate::config::{HarnessConfig, ProviderKind};
+use crate::config::{ApiKeyKind, HarnessConfig, ProviderKind};
 use crate::protocol::{
     AnthropicStreamChunk, ChatMessage, OllamaStreamChunk, OpenAiStreamChunk, Role, ToolCall,
     ToolDefinition, ToolFunctionCall,
 };
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
-use reqwest::Client;
+use reqwest::{Client, RequestBuilder};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -179,6 +179,28 @@ fn build_anthropic_payload(
     payload
 }
 
+/// Attach credentials to a request. Anthropic requests carry exactly one
+/// credential header, matching Claude Code: Bearer for auth tokens,
+/// x-api-key for API keys. All other providers use Bearer.
+fn apply_auth(mut req: RequestBuilder, config: &HarnessConfig) -> RequestBuilder {
+    if config.provider.uses_anthropic_wire() {
+        req = req.header("anthropic-version", "2023-06-01");
+        if let Some(key) = &config.api_key {
+            if !key.is_empty() {
+                req = match config.api_key_kind {
+                    ApiKeyKind::Bearer => req.bearer_auth(key),
+                    ApiKeyKind::XApiKey => req.header("x-api-key", key.as_str()),
+                };
+            }
+        }
+    } else if let Some(key) = &config.api_key {
+        if !key.is_empty() {
+            req = req.bearer_auth(key);
+        }
+    }
+    req
+}
+
 pub async fn fetch_endpoint_models(client: &Client, config: &HarnessConfig) -> Result<Vec<String>> {
     let base = config.base_url.trim_end_matches('/');
     let url = match config.provider {
@@ -196,20 +218,7 @@ pub async fn fetch_endpoint_models(client: &Client, config: &HarnessConfig) -> R
         }
     };
 
-    let mut req = client.get(&url).timeout(Duration::from_secs(6));
-    if config.provider.uses_anthropic_wire() {
-        req = req.header("anthropic-version", "2023-06-01");
-        if let Some(key) = &config.api_key {
-            if !key.is_empty() {
-                req = req.header("x-api-key", key.as_str());
-            }
-        }
-    }
-    if let Some(key) = &config.api_key {
-        if !key.is_empty() {
-            req = req.bearer_auth(key);
-        }
-    }
+    let mut req = apply_auth(client.get(&url).timeout(Duration::from_secs(6)), config);
 
     let resp = req
         .send()
@@ -330,25 +339,9 @@ pub async fn stream_chat_completion(
         }
     };
 
-    let mut req = client.post(&url).json(&body);
-    if config.provider.uses_anthropic_wire() {
-        // Real Anthropic expects x-api-key; Bearer-token proxies such as
-        // TokenRouter (Claude Code ANTHROPIC_AUTH_TOKEN style) expect
-        // Authorization. Send both; each server uses the one it knows.
-        req = req.header("anthropic-version", "2023-06-01");
-        if let Some(key) = &config.api_key {
-            if !key.is_empty() {
-                req = req.header("x-api-key", key.as_str());
-            }
-        }
-    }
+    let mut req = apply_auth(client.post(&url).json(&body), config);
     if matches!(config.provider, ProviderKind::OpencodeFree | ProviderKind::OpencodeGo) {
         req = req.header("x-opencode-session", &config.session_id);
-    }
-    if let Some(key) = &config.api_key {
-        if !key.is_empty() {
-            req = req.bearer_auth(key);
-        }
     }
 
     let response = req
@@ -664,6 +657,11 @@ mod tests {
             base_url,
             model: "test-model".to_string(),
             api_key: Some("test-key".to_string()),
+            api_key_kind: if provider == ProviderKind::Anthropic {
+                ApiKeyKind::XApiKey
+            } else {
+                ApiKeyKind::Bearer
+            },
             session_id: "test-session".to_string(),
             workspace_root: PathBuf::from("."),
             temperature: 0.2,
@@ -826,6 +824,7 @@ mod tests {
 
         assert!(captured.starts_with("POST /v1/messages"), "request line: {}", captured.lines().next().unwrap_or_default());
         assert!(lower.contains("x-api-key: test-key"), "missing x-api-key header");
+        assert!(!lower.contains("authorization:"), "x-api-key mode must not send Bearer");
         assert!(captured.contains("\"system\":\"You are Forge.\""), "system split not sent");
         assert_eq!(output.content, "Hello world");
         assert_eq!(output.tool_calls.len(), 1);
@@ -836,6 +835,32 @@ mod tests {
         assert_eq!(output.usage.completion_tokens, 9);
         assert_eq!(output.usage.cached_tokens, 7);
         assert!(!output.usage.is_estimated);
+    }
+
+    #[tokio::test]
+    async fn anthropic_bearer_token_sent_without_x_api_key() {
+        let body = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        );
+        let (base_url, server) = serve_once(body.to_string()).await;
+        let mut config = test_config(ProviderKind::Anthropic, base_url);
+        config.api_key_kind = ApiKeyKind::Bearer;
+        let messages = vec![ChatMessage::user("hi")];
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let output = stream_chat_completion(&Client::new(), &config, &messages, &[], tx)
+            .await
+            .unwrap();
+        let captured = server.await.unwrap();
+        let lower = captured.to_ascii_lowercase();
+
+        assert!(lower.contains("authorization: bearer test-key"), "missing bearer header");
+        assert!(!lower.contains("x-api-key:"), "bearer mode must not send x-api-key");
+        assert_eq!(output.content, "ok");
     }
 
     #[tokio::test]

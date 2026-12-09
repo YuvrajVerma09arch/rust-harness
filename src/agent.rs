@@ -144,7 +144,11 @@ impl AgentHarness {
         cfg.provider = provider;
         cfg.base_url = HarnessConfig::resolve_base_url(provider, base_url);
         cfg.model = HarnessConfig::resolve_model(provider, model);
-        cfg.api_key = HarnessConfig::env_api_key_for(provider);
+        let (api_key, api_key_kind) = HarnessConfig::env_credential_for(provider)
+            .map(|(key, kind)| (Some(key), kind))
+            .unwrap_or((None, crate::config::ApiKeyKind::Bearer));
+        cfg.api_key = api_key;
+        cfg.api_key_kind = api_key_kind;
     }
 
     pub fn set_policy(&mut self, policy: PermissionPolicy) {
