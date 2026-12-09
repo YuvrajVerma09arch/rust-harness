@@ -52,13 +52,19 @@ struct PartialToolCall {
 /// tolerating bases given with or without the `/v1` prefix (Claude Code
 /// style ANTHROPIC_BASE_URL values have no `/v1` suffix).
 fn anthropic_url(base: &str, suffix: &str) -> String {
-    let base = base.trim_end_matches('/');
-    if base.ends_with(suffix) {
-        base.to_string()
-    } else if base.ends_with("/v1") {
-        format!("{base}{suffix}")
+    let mut origin = base.trim_end_matches('/');
+    // Tolerate bases given as a full endpoint (…/v1/messages or
+    // …/v1/models): strip the endpoint, then re-join the wanted suffix.
+    for known in ["/v1/messages", "/v1/models", "/messages", "/models"] {
+        if let Some(stripped) = origin.strip_suffix(known) {
+            origin = stripped;
+            break;
+        }
+    }
+    if origin.ends_with("/v1") {
+        format!("{origin}{suffix}")
     } else {
-        format!("{base}/v1{suffix}")
+        format!("{origin}/v1{suffix}")
     }
 }
 
@@ -908,6 +914,14 @@ mod tests {
         );
         assert_eq!(
             anthropic_url("https://api.anthropic.com/v1/messages", "/messages"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            anthropic_url("https://api.anthropic.com/v1/messages", "/models"),
+            "https://api.anthropic.com/v1/models"
+        );
+        assert_eq!(
+            anthropic_url("https://api.anthropic.com/v1/models", "/messages"),
             "https://api.anthropic.com/v1/messages"
         );
     }
