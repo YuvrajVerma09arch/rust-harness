@@ -253,16 +253,8 @@ impl HarnessConfig {
         Self::env_credential_for_with(provider, &|n| std::env::var(n).ok())
     }
 
-    pub fn env_api_key_for(provider: ProviderKind) -> Option<String> {
-        Self::env_credential_for(provider).map(|(key, _)| key)
-    }
-
     /// Provider-specific base URL from the environment, if configured.
     /// For kllm this is the ngrok URL printed by `kllm up` / `kllm status`.
-    pub fn env_base_url_for(provider: ProviderKind) -> Option<String> {
-        Self::env_base_url_for_with(provider, &|n| std::env::var(n).ok())
-    }
-
     pub fn env_base_url_for_with(
         provider: ProviderKind,
         getter: &dyn Fn(&str) -> Option<String>,
@@ -275,10 +267,6 @@ impl HarnessConfig {
     }
 
     /// Provider-specific model id from the environment, if configured.
-    pub fn env_model_for(provider: ProviderKind) -> Option<String> {
-        Self::env_model_for_with(provider, &|n| std::env::var(n).ok())
-    }
-
     pub fn env_model_for_with(
         provider: ProviderKind,
         getter: &dyn Fn(&str) -> Option<String>,

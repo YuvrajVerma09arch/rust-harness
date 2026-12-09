@@ -313,7 +313,7 @@ pub async fn fetch_endpoint_models(client: &Client, config: &HarnessConfig) -> R
         }
     };
 
-    let mut req = apply_auth(client.get(&url).timeout(Duration::from_secs(6)), config);
+    let req = apply_auth(client.get(&url).timeout(Duration::from_secs(6)), config);
 
     let resp = req
         .send()
