@@ -100,7 +100,8 @@ export KLLM_MODEL="<model-from-kllm-status>"
 # without /v1). The kllm key must be passed explicitly as the Anthropic
 # token for this command only; never point your global Anthropic
 # credential at the kllm endpoint:
-ANTHROPIC_AUTH_TOKEN="$KLLM_API_KEY" ./target/release/forge --provider anthropic --base-url https://xxxx.ngrok-free.app --model <model-from-kllm-status>
+: "${KLLM_API_KEY:?set KLLM_API_KEY from the kllm status output first}"
+ANTHROPIC_API_KEY= ANTHROPIC_AUTH_TOKEN="$KLLM_API_KEY" ./target/release/forge --provider anthropic --base-url https://xxxx.ngrok-free.app --model <model-from-kllm-status>
 ```
 
 The model must be an instruct GGUF whose chat template supports tool calling. The server must be running (`kllm up`) while ForgeCode uses it; after `kllm down` the URL stops answering.
