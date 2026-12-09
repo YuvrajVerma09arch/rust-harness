@@ -24,6 +24,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 enum CliProvider {
     Ollama,
     OpenaiCompat,
+    Kllm,
+    Anthropic,
     OpencodeFree,
     OpencodeGo,
 }
@@ -36,9 +38,9 @@ enum CliPolicy {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "forge", version, about = "Fast local-codebase coding harness in Rust for local LLMs and OpenCode Free/Go")]
+#[command(name = "forge", version, about = "Fast local-codebase coding harness in Rust for local LLMs, Anthropic, and OpenCode Free/Go")]
 struct Args {
-    /// Model backend provider (ollama, openai-compat, opencode-free, opencode-go)
+    /// Model backend provider (anthropic, ollama, openai-compat, kllm, opencode-free, opencode-go)
     #[arg(long, value_enum, default_value = "ollama")]
     provider: CliProvider,
 
@@ -309,6 +311,8 @@ async fn main() -> Result<()> {
     let provider = match args.provider {
         CliProvider::Ollama => ProviderKind::Ollama,
         CliProvider::OpenaiCompat => ProviderKind::OpenaiCompat,
+        CliProvider::Kllm => ProviderKind::Kllm,
+        CliProvider::Anthropic => ProviderKind::Anthropic,
         CliProvider::OpencodeFree => ProviderKind::OpencodeFree,
         CliProvider::OpencodeGo => ProviderKind::OpencodeGo,
     };
@@ -318,12 +322,8 @@ async fn main() -> Result<()> {
         CliPolicy::FullSandbox => PermissionPolicy::FullSandbox,
     };
 
-    let base_url = args
-        .base_url
-        .unwrap_or_else(|| HarnessConfig::default_base_url(provider).to_string());
-    let model = args
-        .model
-        .unwrap_or_else(|| HarnessConfig::default_model(provider).to_string());
+    let base_url = HarnessConfig::resolve_base_url(provider, args.base_url);
+    let model = HarnessConfig::resolve_model(provider, args.model);
     let api_key = HarnessConfig::env_api_key_for(provider);
 
     let sandbox = WorkspaceSandbox::new(&args.workspace)?;

@@ -142,8 +142,8 @@ impl AgentHarness {
     pub fn set_provider(&mut self, provider: ProviderKind, base_url: Option<String>, model: Option<String>) {
         let cfg = Arc::make_mut(&mut self.config);
         cfg.provider = provider;
-        cfg.base_url = base_url.unwrap_or_else(|| HarnessConfig::default_base_url(provider).to_string());
-        cfg.model = model.unwrap_or_else(|| HarnessConfig::default_model(provider).to_string());
+        cfg.base_url = HarnessConfig::resolve_base_url(provider, base_url);
+        cfg.model = HarnessConfig::resolve_model(provider, model);
         cfg.api_key = HarnessConfig::env_api_key_for(provider);
     }
 
